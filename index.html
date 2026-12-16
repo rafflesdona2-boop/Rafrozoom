@@ -33,7 +33,7 @@ hr{border:0;border-top:1px solid #363b42;margin:22px 0 4px}
 #stage{flex:1;display:grid;gap:6px;padding:8px;min-width:0;min-height:0;grid-template-columns:repeat(var(--c,1),minmax(0,1fr));grid-template-rows:repeat(var(--r,1),minmax(0,1fr))}
 #stage.pin{grid-template-columns:minmax(0,1fr) 210px;grid-template-rows:repeat(6,minmax(0,1fr));grid-auto-rows:minmax(110px,1fr);overflow:auto}
 .tile{position:relative;background:#2b2e33;border-radius:8px;overflow:hidden;min-width:0;min-height:0}
-#stage.pin .tile.main{grid-column:1;grid-row:1/7}
+#stage.pin .tile.main{grid-column:1;grid-row:1/span var(--n,3)}
 #stage.pin .tile:not(.main){grid-column:2}
 .tile video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .tile.main video{object-fit:contain;background:#000}
@@ -113,7 +113,7 @@ hr{border:0;border-top:1px solid #363b42;margin:22px 0 4px}
     <div id="pc" hidden>
       <h1 id="hi2"></h1>
       <p class="s">Pilih jenis rapat yang ingin dibuat.</p>
-      <select id="priv"><option value="0">Publik: kode langsung masuk</option><option value="1">Privat: perlu izin peserta di dalam</option></select>
+      <select id="priv"><option value="1">Privat: perlu izin pembuat rapat</option><option value="0">Publik: kode langsung masuk</option></select>
       <button class="btn" id="create">Buat rapat</button>
       <button class="btn g back">Kembali</button>
     </div>
@@ -123,7 +123,7 @@ hr{border:0;border-top:1px solid #363b42;margin:22px 0 4px}
 <div id="wait" hidden>
   <div class="card" style="text-align:center">
     <h1>Menunggu izin</h1>
-    <p class="s" style="margin-top:8px">Rapat ini privat. Peserta di dalam sedang diminta menyetujui Anda.</p>
+    <p class="s" style="margin-top:8px">Rapat ini privat. Pembuat rapat sedang diminta menyetujui Anda.</p>
     <button class="btn g" onclick="location.href=location.pathname">Batal</button>
   </div>
 </div>
@@ -181,7 +181,7 @@ const icon=(p,slash,sz=24)=>`<svg viewBox="0 0 24 24" width="${sz}" height="${sz
 let peer,hubPeer,hubConn,code,priv=false,leaving=false;
 let me={},local,camTrack,rawTrack,screenStream,hasCam=true,hasMic=true,camOn=true,micOn=true;
 let roster=[],remotes={},calls={},tiles={},asks={},side=null,unread=0;
-const SIG='zmx-';
+const SIG='zmx-',MAKS=100;
 
 function toast(t,ms=4000){const e=$('#toast');e.textContent=t;e.hidden=false;clearTimeout(toast.t);toast.t=setTimeout(()=>e.hidden=true,ms)}
 function fail(m){alert(m);location.href=location.pathname}
@@ -206,10 +206,11 @@ function startHub(c,onReady,onFail){
     cn.on('data',m=>{
       if(m.t=='join'){
         const name=String(m.name||'Tamu').slice(0,30);
-        if(!priv||!reg.length)admit(cn,name);
-        else{pend[cn.peer]={cn,name};cn.send({t:'wait'});bc({t:'ask',id:cn.peer,name})}
+        if(reg.length+Object.keys(pend).length>=MAKS){cn.send({t:'full'});setTimeout(()=>cn.close(),400)}
+        else if(!priv||!reg.length)admit(cn,name);
+        else{pend[cn.peer]={cn,name};cn.send({t:'wait'});const h=reg[0]&&conns[reg[0].pid];h&&h.send({t:'ask',id:cn.peer,name})}
       }else if(m.t=='decide'){
-        const p=pend[m.id];if(!p||!conns[cn.peer])return;
+        const p=pend[m.id];if(!p||!reg[0]||reg[0].pid!=cn.peer)return;
         delete pend[m.id];bc({t:'askdone',id:m.id});
         if(m.ok)admit(p.cn,p.name);else{p.cn.send({t:'no'});setTimeout(()=>p.cn.close(),400)}
       }else if(!conns[cn.peer])return;
@@ -234,7 +235,7 @@ async function askPerms(){
   if(!md||!md.getUserMedia)return null;
   if(pre&&pre.getTracks().some(t=>t.readyState=='live'))return pre;
   let st=null;
-  try{st=await md.getUserMedia({video:{width:{ideal:1280},height:{ideal:720},facingMode:'user'},audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}})}
+  try{st=await md.getUserMedia({video:{width:{ideal:640},height:{ideal:480},frameRate:{ideal:24,max:24},facingMode:'user'},audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}})}
   catch{
     const v=await md.getUserMedia({video:true}).catch(()=>null);
     const a=await md.getUserMedia({audio:true}).catch(()=>null);
@@ -273,11 +274,11 @@ async function enter(c,name){
     if(e.type=='peer-unavailable')fail('Kode rapat tidak ditemukan atau rapat sudah berakhir.');
     else if(!leaving)toast('Kesalahan koneksi: '+e.type);
   });
-  peer.on('call',cl=>{
+  peer.on('call',cl=>whenKnown(cl.peer,()=>{
     if(cl.metadata&&cl.metadata.screen){cl.answer();setupScreen(cl);return}
     cl.answer(local);setupCall(cl);
     if(screenStream)sendScreenTo(cl.peer);
-  });
+  }));
   peer.on('open',id=>{
     me.id=id;
     hubConn=peer.connect(SIG+c,{reliable:true});
@@ -303,6 +304,7 @@ function sendScreenTo(pid){
 }
 function onHub(m){
   if(m.t=='wait'){$('#lobby').hidden=true;$('#wait').hidden=false}
+  else if(m.t=='full')fail('Rapat sudah penuh.');
   else if(m.t=='no')fail('Permintaan bergabung ditolak.');
   else if(m.t=='ok'){
     $('#lobby').hidden=true;$('#wait').hidden=true;$('#app').hidden=false;
@@ -321,6 +323,30 @@ function onHub(m){
   else if(m.t=='chat')addMsg(m);
   else if(m.t=='ask'){asks[m.id]=m.name;renderAsks()}
   else if(m.t=='askdone'){delete asks[m.id];renderAsks()}
+}
+function limit(c,kbps,h,fps){
+  const pc=c&&c.peerConnection;if(!pc)return;
+  pc.getSenders().forEach(x=>{
+    if(!x.track||x.track.kind!='video')return;
+    const p=x.getParameters();if(!p.encodings||!p.encodings.length)return;
+    const e=p.encodings[0],height=x.track.getSettings().height||h;
+    e.maxBitrate=kbps*1000;e.maxFramerate=fps;e.scaleResolutionDownBy=Math.max(1,height/h);
+    x.setParameters(p).catch(()=>{});
+  });
+}
+/* makin ramai, makin kecil video yang dikirim ke tiap orang */
+function tune(){
+  const n=Object.keys(calls).length;
+  const q=n<=2?[600,480,24]:n<=5?[300,360,20]:n<=9?[150,240,15]:[60,180,10];
+  Object.values(calls).forEach(c=>limit(c,...q));
+  const m=Object.keys(screenCalls).length;
+  Object.values(screenCalls).forEach(c=>limit(c,Math.max(250,Math.round(4000/Math.max(1,m))),n<=9?1080:720,15));
+}
+setInterval(tune,3000);
+/* hanya terima panggilan dari orang yang ada di daftar peserta */
+function whenKnown(pid,fn,i=0){
+  if(roster.some(r=>r.pid==pid))fn();
+  else if(i<25)setTimeout(()=>whenKnown(pid,fn,i+1),200);
 }
 function sendState(){hubConn&&hubConn.open&&hubConn.send({t:'state',s:{cam:camOn,mic:micOn,share:!!screenStream}})}
 
@@ -384,6 +410,15 @@ function render(){
 const mq=window.matchMedia('(max-width:700px)');
 function layoutMobile(n,pin){
   const st=$('#stage');
+  if(!mq.matches&&pin){
+    const H=st.clientHeight-16,N=Math.max(1,Math.floor((H+6)/186)),q=Math.floor((H-6*(N-1))/N);
+    st.style.gridTemplateColumns='minmax(0,1fr) '+q+'px';
+    st.style.gridTemplateRows='repeat('+N+','+q+'px)';
+    st.style.gridAutoRows=q+'px';
+    st.style.setProperty('--n',N);
+    st.style.justifyContent=st.style.alignContent='';
+    return;
+  }
   if(!mq.matches||pin||!n){['gridTemplateColumns','gridTemplateRows','gridAutoRows','justifyContent','alignContent'].forEach(k=>st.style[k]='');return}
   const gap=6,cs=getComputedStyle(st),pad=parseFloat(cs.paddingLeft)||0;
   const W=st.clientWidth-pad*2,H=st.clientHeight-pad*2;
@@ -615,7 +650,7 @@ $('#create').onclick=()=>{
   const n=getName();if(!n)return;
   priv=$('#priv').value=='1';
   const t=k=>{
-    const c=String(100000+Math.floor(Math.random()*900000));
+    const c=String(100000+crypto.getRandomValues(new Uint32Array(1))[0]%900000);
     startHub(c,()=>enter(c,n),e=>{
       try{hubPeer.destroy()}catch{}
       if(e.type=='unavailable-id'&&k<5)t(k+1);else fail('Gagal membuat rapat: '+e.type);
