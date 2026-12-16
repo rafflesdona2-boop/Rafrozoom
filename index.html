@@ -17,7 +17,7 @@ button{cursor:pointer;border:0}
 .card label{display:block;font-size:13px;color:#9aa3ad;margin:14px 0 5px}
 .card input[type=text],.card select{width:100%;padding:11px 12px;border-radius:8px;border:1px solid #444b54;background:#15181b}
 .card input:focus,.card select:focus{outline:2px solid #2d8cff;border-color:transparent}
-.chk{display:flex;gap:16px;margin-top:12px;font-size:14px}
+.chk{display:flex;flex-wrap:wrap;gap:8px 16px;margin-top:12px;font-size:14px}
 .chk label{margin:0;color:#ddd;display:flex;gap:6px;align-items:center}
 .btn{width:100%;padding:12px;border-radius:8px;background:#2d8cff;font-weight:600;margin-top:14px}
 .btn:hover{background:#1f78e6}
@@ -98,6 +98,7 @@ hr{border:0;border-top:1px solid #363b42;margin:22px 0 4px}
       <div class="chk">
         <label><input type="checkbox" id="offcam"> Kamera mati saat masuk</label>
         <label><input type="checkbox" id="offmic"> Mikrofon mati</label>
+        <label><input type="checkbox" id="clear" checked> Suara jernih / volume media (disarankan pakai headset)</label>
       </div>
       <button class="btn" id="goJoin">Gabung rapat</button>
       <button class="btn g" id="goCreate">Buat rapat</button>
@@ -233,7 +234,7 @@ async function askPerms(){
   if(!md||!md.getUserMedia)return null;
   if(pre&&pre.getTracks().some(t=>t.readyState=='live'))return pre;
   let st=null;
-  try{st=await md.getUserMedia({video:{width:{ideal:1280},height:{ideal:720},facingMode:'user'},audio:{echoCancellation:true,noiseSuppression:true}})}
+  try{st=await md.getUserMedia({video:{width:{ideal:1280},height:{ideal:720},facingMode:'user'},audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}})}
   catch{
     const v=await md.getUserMedia({video:true}).catch(()=>null);
     const a=await md.getUserMedia({audio:true}).catch(()=>null);
@@ -244,6 +245,8 @@ async function askPerms(){
 async function getMedia(){
   local=await askPerms()||new MediaStream();
   hasMic=local.getAudioTracks().length>0;
+  const ca=local.getAudioTracks()[0];
+  if(ca){const on=!$('#clear').checked;ca.applyConstraints({echoCancellation:on,noiseSuppression:on,autoGainControl:on}).catch(()=>{})}
   if(!hasMic){
     const AC=window.AudioContext||window.webkitAudioContext;
     silentAC=new AC();local.addTrack(silentAC.createMediaStreamDestination().stream.getAudioTracks()[0]);
@@ -263,14 +266,18 @@ async function getMedia(){
 
 /* ---------- Masuk ke rapat ---------- */
 async function enter(c,name){
-  code=c;me.name=name;
+  code=c;me.name=name;ensureAudio();
   await getMedia();
   peer=new Peer();
   peer.on('error',e=>{
     if(e.type=='peer-unavailable')fail('Kode rapat tidak ditemukan atau rapat sudah berakhir.');
     else if(!leaving)toast('Kesalahan koneksi: '+e.type);
   });
-  peer.on('call',cl=>{cl.answer(local);setupCall(cl)});
+  peer.on('call',cl=>{
+    if(cl.metadata&&cl.metadata.screen){cl.answer();setupScreen(cl);return}
+    cl.answer(local);setupCall(cl);
+    if(screenStream)sendScreenTo(cl.peer);
+  });
   peer.on('open',id=>{
     me.id=id;
     hubConn=peer.connect(SIG+c,{reliable:true});
@@ -279,10 +286,20 @@ async function enter(c,name){
     hubConn.on('close',()=>{if(!leaving)toast('Penghubung rapat terputus. Panggilan yang sudah tersambung tetap jalan, tetapi chat dan peserta baru tidak bisa.',8000)});
   });
 }
+const screens={},screenCalls={};
 function setupCall(c){
   calls[c.peer]=c;
-  c.on('stream',s=>{remotes[c.peer]=s;if(screenStream)swap(screenStream.getVideoTracks()[0],c);if(mix)swapAudio(mix.track,c);render()});
-  c.on('close',()=>{delete calls[c.peer];delete remotes[c.peer]});
+  c.on('stream',s=>{remotes[c.peer]=s;render()});
+  c.on('close',()=>{if(calls[c.peer]===c){delete calls[c.peer];delete remotes[c.peer]}render()});
+}
+function setupScreen(c){
+  c.on('stream',s=>{screens[c.peer]=s;render()});
+  c.on('close',()=>{delete screens[c.peer];render()});
+}
+function sendScreenTo(pid){
+  if(!screenStream||!peer)return;
+  try{screenCalls[pid]&&screenCalls[pid].close()}catch{}
+  screenCalls[pid]=peer.call(pid,screenStream,{metadata:{screen:true}});
 }
 function onHub(m){
   if(m.t=='wait'){$('#lobby').hidden=true;$('#wait').hidden=false}
@@ -296,6 +313,8 @@ function onHub(m){
   else if(m.t=='roster'){
     roster=m.list;
     for(const k in calls)if(!roster.some(r=>r.pid==k)){calls[k].close();delete calls[k];delete remotes[k]}
+    for(const k in screenCalls)if(!roster.some(r=>r.pid==k)){try{screenCalls[k].close()}catch{}delete screenCalls[k]}
+    for(const k in screens)if(!roster.some(r=>r.pid==k))delete screens[k];
     render();
   }
   else if(m.t=='noshare'){stopShare();toast((m.name||'Peserta lain')+' sedang presentasi. Tunggu sampai presentasi selesai.',5000)}
@@ -310,34 +329,56 @@ function tile(pid){
   if(tiles[pid])return tiles[pid];
   const el=document.createElement('div');el.className='tile';
   el.innerHTML='<video autoplay playsinline></video><div class="nm"></div><div class="lb"><span class="mi"></span><span class="n"></span></div>';
-  el.v=el.firstChild;el.v.muted=pid==me.id;
+  el.v=el.firstChild;el.v.muted=true;
   return tiles[pid]=el;
+}
+let actx=null;const routes={};
+function ensureAudio(){
+  try{
+    if(!actx){const AC=window.AudioContext||window.webkitAudioContext;if(AC){actx=new AC();actx.onstatechange=()=>{if(!$('#app').hidden)render()}}}
+    if(actx&&actx.state=='suspended')actx.resume();
+  }catch{}
+}
+['click','touchstart','keydown'].forEach(ev=>addEventListener(ev,ensureAudio,{passive:true}));
+function dropRoute(k){const r=routes[k];if(r){try{r.src.disconnect()}catch{}delete routes[k]}}
+function routeAudio(key,s){
+  if(!actx||actx.state!='running')return;
+  const has=s&&s.getAudioTracks().length>0,r=routes[key];
+  if(r&&r.stream===s&&has)return;
+  if(r)dropRoute(key);
+  if(!has)return;
+  try{const src=actx.createMediaStreamSource(s);src.connect(actx.destination);routes[key]={src,stream:s}}catch{}
 }
 function render(){
   const st=$('#stage');
   const L=roster.map(r=>r.pid==me.id?{...r,cam:camOn,mic:micOn,share:!!screenStream}:r);
-  const pin=L.find(r=>r.share&&r.pid!=me.id)||L.find(r=>r.share);
-  L.sort((a,b)=>(b===pin)-(a===pin));
+  const items=[];
+  L.forEach(r=>{items.push({key:r.pid,r,scr:false});if(r.share)items.push({key:r.pid+'~s',r,scr:true})});
+  const pin=items.find(i=>i.scr&&i.r.pid!=me.id)||items.find(i=>i.scr);
+  items.sort((a,b)=>(b===pin)-(a===pin));
   st.classList.toggle('pin',!!pin);
-  layoutMobile(L.length,!!pin);
-  const ids=new Set(L.map(r=>r.pid));
-  for(const k in tiles)if(!ids.has(k)){tiles[k].remove();delete tiles[k]}
-  const n=L.length,c=pin?1:n<=1?1:n<=4?2:n<=9?3:4;
+  layoutMobile(items.length,!!pin);
+  const keys=new Set(items.map(i=>i.key));
+  for(const k in tiles)if(!keys.has(k)){tiles[k].remove();delete tiles[k]}
+  for(const k in routes)if(!keys.has(k))dropRoute(k);
+  const n=items.length,c=pin?1:n<=1?1:n<=4?2:n<=9?3:4;
   st.style.setProperty('--c',c);st.style.setProperty('--r',Math.ceil(n/c));
-  L.forEach((r,i)=>{
-    const el=tile(r.pid),mine=r.pid==me.id;
-    el.classList.toggle('main',r===pin);
-    const s=mine?(r.share?screenStream:local):remotes[r.pid];
+  items.forEach((it,i)=>{
+    const r=it.r,mine=r.pid==me.id,el=tile(it.key);
+    el.classList.toggle('main',it===pin);
+    const s=it.scr?(mine?screenStream:screens[r.pid]):(mine?local:remotes[r.pid]);
     if(s&&el.v.srcObject!==s)el.v.srcObject=s;
-    const showV=r.cam||r.share;
+    el.v.muted=mine||(!!actx&&actx.state=='running');
+    if(!mine)routeAudio(it.key,s);
+    const showV=it.scr||r.cam;
     el.v.style.display=showV?'':'none';
-    el.v.style.transform=mine&&!r.share?'scaleX(-1)':'';
+    el.v.style.transform=mine&&!it.scr?'scaleX(-1)':'';
     const nm=el.querySelector('.nm');nm.hidden=showV;nm.textContent=r.name;
-    el.querySelector('.n').textContent=r.name+(mine?' (Anda)':'')+(r.share?' · presentasi':'');
-    el.querySelector('.mi').innerHTML=r.mic?'':icon('mic',1,15);
+    el.querySelector('.n').textContent=r.name+(mine?' (Anda)':'')+(it.scr?' · presentasi':'');
+    el.querySelector('.mi').innerHTML=(!it.scr&&!r.mic)?icon('mic',1,15):'';
     if(st.children[i]!==el)st.insertBefore(el,st.children[i]||null);
   });
-  $('#bpeo').innerHTML=icon('peo')+`<span>Peserta (${n})</span>`;
+  $('#bpeo').innerHTML=icon('peo')+`<span>Peserta (${L.length})</span>`;
   if(side=='people')renderPeople(L);
 }
 const mq=window.matchMedia('(max-width:700px)');
@@ -402,21 +443,6 @@ function swap(t,only){
     if(s)s.replaceTrack(t);
   });
 }
-function swapAudio(t,only){
-  (only?[only]:Object.values(calls)).forEach(c=>{
-    const s=c.peerConnection&&c.peerConnection.getSenders().find(s=>s.track&&s.track.kind=='audio');
-    if(s)s.replaceTrack(t).catch(()=>{});
-  });
-}
-let mix=null;
-function startMix(screenAudio){
-  const AC=window.AudioContext||window.webkitAudioContext,ac=new AC(),dest=ac.createMediaStreamDestination();
-  const mic=local.getAudioTracks()[0];
-  if(mic)ac.createMediaStreamSource(new MediaStream([mic])).connect(dest);
-  ac.createMediaStreamSource(new MediaStream([screenAudio])).connect(dest);
-  if(ac.state=='suspended')ac.resume();
-  mix={ac,track:dest.stream.getAudioTracks()[0]};
-}
 $('#bshare').onclick=async()=>{
   if(screenStream)return stopShare();
   const busy=()=>roster.find(r=>r.share&&r.pid!=me.id);
@@ -428,17 +454,16 @@ $('#bshare').onclick=async()=>{
   o=busy();
   if(o){ss.getTracks().forEach(t=>t.stop());return toast(o.name+' baru saja mulai presentasi. Tunggu sampai selesai.',5000)}
   screenStream=ss;
-  const t=ss.getVideoTracks()[0],a=ss.getAudioTracks()[0];
-  t.onended=stopShare;swap(t);
-  if(a){startMix(a);swapAudio(mix.track);toast('Audio presentasi ikut dibagikan.',3000)}
+  ss.getVideoTracks()[0].onended=stopShare;
+  Object.keys(calls).forEach(sendScreenTo);
+  if(ss.getAudioTracks().length)toast('Audio presentasi ikut dibagikan.',3000);
   else toast('Audio tidak ikut dibagikan. Saat memilih layar/tab, centang "Bagikan audio" (hanya didukung Chrome/Edge di komputer).',7000);
   ui();sendState();render();
 };
 function stopShare(){
   if(!screenStream)return;
   screenStream.getTracks().forEach(t=>t.stop());screenStream=null;
-  swap(camTrack);
-  if(mix){swapAudio(local.getAudioTracks()[0]);try{mix.ac.close()}catch{}mix=null}
+  for(const k in screenCalls){try{screenCalls[k].close()}catch{}delete screenCalls[k]}
   ui();sendState();render();
 }
 function openSide(w){
@@ -503,7 +528,7 @@ function cover(c,im,w,h){const iw=im.width,ih=im.height,k=Math.max(w/iw,h/ih);c.
 function useTrack(t){
   if(!t||camTrack===t)return;
   local.removeTrack(camTrack);local.addTrack(t);camTrack=t;t.enabled=camOn;
-  if(!screenStream)swap(t);
+  swap(t);
 }
 async function startSeg(){
   if(segOn)return;
